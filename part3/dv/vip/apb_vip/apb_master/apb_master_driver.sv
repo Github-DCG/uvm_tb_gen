@@ -21,6 +21,7 @@ class apb_master_driver extends uvm_driver #(apb_master_item);
     apb_master_config cfg;
     uvm_event_pool events;
     protected process processes[string];
+    protected apb_master_item req;
 
     extern                   function new(string name = "apb_master_driver",uvm_component parent = null);
     extern           virtual function void connect_phase(uvm_phase phase);
@@ -63,31 +64,84 @@ endtask : run_phase
 
 task apb_master_driver :: get_and_drive();
     uvm_event get_req_evt = events.get($sformatf("%s_get_req_evt", cfg.get_name()));
+    int loop_cnt;
+    int timeout_cycles;
+    bit support_b2b;
     `uvm_info(get_type_name(),"Starting task get_and_drive...", UVM_HIGH)
 
+    // 获取下一个事务
     seq_item_port.get_next_item(req);
     `uvm_info(get_type_name(), $sformatf("Get transaction:%0s", req.sprint()), UVM_HIGH)
     get_req_evt.trigger();
-    @(vif.mcb)
+
+    // 配置项保护
+    if (cfg == null) begin
+        timeout_cycles = 100;
+        support_b2b = 1;
+    end else begin
+        timeout_cycles = cfg.pready_timeout_cycles;
+        support_b2b = cfg.support_back_to_back;
+    end
+
+    // Setup phase (penable == 0)
+    @(vif.mcb);
     vif.mcb.paddr    <= req.addr;
     vif.mcb.pwrite   <= bit'(req.direction);
     vif.mcb.psel     <= 1'b1;
     if (req.direction == WRITE)
         vif.mcb.pwdata   <= req.data;
-    @(vif.mcb)
+
+    // Next clock: move to access phase
+    @(vif.mcb);
     vif.mcb.penable  <= 1'b1;
-    @(vif.mcb)
-    while(vif.mcb.pready !== 1'b1) begin
+
+    // Access phase: 立即开始检测 pready/pslverr
+    loop_cnt = 0;
+    req.pslverr = 0;
+    req.status = 0;
+    req.err_str = "";
+    while (vif.mcb.pready !== 1'b1) begin
+        // 若观察到 PSLVERR，可记录但仍等待 PREady 为 1 完成传输
+        if (vif.mcb.pslverr === 1'b1) begin
+            req.pslverr = 1;
+            req.status = 1; // error
+            req.err_str = "PSLVERR asserted by slave";
+            `uvm_warning(get_type_name(), $sformatf("PSLVERR observed for addr=0x%0h at time %0t", req.addr, $time));
+        end
         @(vif.mcb);
+        loop_cnt++;
+        if (loop_cnt >= timeout_cycles) begin
+            req.status = -1; // timeout
+            req.err_str = $sformatf("PREady timeout after %0d cycles", timeout_cycles);
+            `uvm_error(get_type_name(), $sformatf("PREady timeout for addr=0x%0h", req.addr));
+            break;
+        end
     end
+
+    // 当 pready==1 或超时后读取数据/状态
     if (req.direction == READ) begin
         req.data = vif.mcb.prdata;
     end
-    vif.mcb.psel     <= 1'b0;
+    // 记录最后一次 pslverr（若尚未记录）
+    if (req.pslverr == 0 && vif.mcb.pslverr === 1'b1) begin
+        req.pslverr = 1;
+        req.status = 1;
+        req.err_str = "PSLVERR asserted by slave";
+    end
+
+    // 结束 access：将 penable 拉低（进入 setup/idle）
+    @(vif.mcb);
     vif.mcb.penable  <= 1'b0;
-    vif.mcb.pwrite   <= 1'b0;
-    vif.mcb.paddr    <= 'h0;
-    vif.mcb.pwdata   <= 'h0;
+
+    // 根据是否支持 back-to-back 决定是否清除 psel/数据
+    if (!support_b2b) begin
+        vif.mcb.psel     <= 1'b0;
+        vif.mcb.pwrite   <= 1'b0;
+        vif.mcb.paddr    <= 'h0;
+        vif.mcb.pwdata   <= 'h0;
+    end
+
+    // 完成事务并返回给 sequencer
     seq_item_port.item_done();
     get_req_evt.reset();
     `uvm_info(get_type_name(),"Finish task get_and_drive...", UVM_HIGH)

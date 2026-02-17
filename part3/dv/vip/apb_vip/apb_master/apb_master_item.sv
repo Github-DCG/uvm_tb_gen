@@ -19,10 +19,19 @@ class apb_master_item extends apb_base_item;
     
     `uvm_object_utils_begin(apb_master_item)
     `uvm_object_utils_end
+
+    // 回传状态/错误信息
+    bit    pslverr;      // 从 slave 返回的 PSLVERR
+    int    status;       // 0: OK, 1: ERROR, -1: TIMEOUT (可扩展)
+    string err_str;      // 错误描述（可选）
+
     extern function new(string name = "apb_master_item");
 endclass : apb_master_item
 
 function apb_master_item :: new(string name = "apb_master_item");
     super.new(name);
+    pslverr = 0;
+    status  = 0;
+    err_str = "";
 endfunction : new
 `endif //APB_MASTER_ITEM__SV
